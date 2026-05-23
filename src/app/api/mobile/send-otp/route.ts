@@ -1,6 +1,7 @@
 import { NextResponse } from "next/server";
 import { db } from "@/lib/firebaseClient";
 import { doc, getDoc, setDoc, updateDoc } from "firebase/firestore";
+import { getOptionalMobileAuth } from "@/lib/mobileAuth";
 
 type FcmTokenEntry = {
   token: string;
@@ -21,12 +22,22 @@ type UserBasePayload = {
  */
 export async function POST(req: Request) {
   try {
+    const auth = getOptionalMobileAuth(req);
+    if (auth.tokenPresent && !auth.isValid) {
+      console.warn("MOBILE_AUTH_INVALID_TOKEN send-otp", auth.error);
+    }
+
     const { phone, name, isWhatsAppUpdateEnabled, fcmToken, platform } =
       await req.json();
 
     if (!phone || phone.length !== 10 || !name) {
       return NextResponse.json(
-        { message: "Invalid phone or name" },
+        {
+          data: null,
+          success: false,
+          error: "Invalid phone or name",
+          message: "Invalid phone or name",
+        },
         { status: 400 }
       );
     }
@@ -88,13 +99,20 @@ export async function POST(req: Request) {
     }
 
     return NextResponse.json({
+      data: null,
       success: true,
+      error: null,
       message: "User prepared for OTP verification",
     });
   } catch (error) {
     console.error("SEND_OTP_ERROR", error);
     return NextResponse.json(
-      { message: "Failed to process send-otp", error: String(error) },
+      {
+        data: null,
+        success: false,
+        error: String(error),
+        message: "Failed to process send-otp",
+      },
       { status: 500 }
     );
   }

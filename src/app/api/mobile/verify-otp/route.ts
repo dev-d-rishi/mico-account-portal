@@ -5,9 +5,9 @@ import {
   getDoc,
   updateDoc,
   serverTimestamp,
-  collection,
-  addDoc,
 } from "firebase/firestore";
+import { getOptionalMobileAuth } from "@/lib/mobileAuth";
+import { sendOtpVerifiedNotification } from "@/lib/services/notificationService";
 
 /**
  * POST /api/mobile/verify-otp
@@ -15,11 +15,21 @@ import {
  */
 export async function POST(req: Request) {
   try {
+    const auth = getOptionalMobileAuth(req);
+    if (auth.tokenPresent && !auth.isValid) {
+      console.warn("MOBILE_AUTH_INVALID_TOKEN verify-otp", auth.error);
+    }
+
     const { phone } = await req.json();
 
     if (!phone || phone.length !== 10) {
       return NextResponse.json(
-        { message: "Invalid phone number" },
+        {
+          data: null,
+          success: false,
+          error: "Invalid phone number",
+          message: "Invalid phone number",
+        },
         { status: 400 }
       );
     }
@@ -29,7 +39,12 @@ export async function POST(req: Request) {
 
     if (!userSnap.exists()) {
       return NextResponse.json(
-        { message: "User not found" },
+        {
+          data: null,
+          success: false,
+          error: "User not found",
+          message: "User not found",
+        },
         { status: 404 }
       );
     }
@@ -38,29 +53,16 @@ export async function POST(req: Request) {
 
     const isFirstVerification = userData?.otpVerified !== true;
 
+    const userDiscount = userData?.discounts ?? userData?.discount;
     /* ------------------------------------------------------------------ */
-    /* 🔔 SEND WELCOME BONUS NOTIFICATION (FIRST TIME ONLY)                */
+    /* 🔔 SEND WELCOME BONUS NOTIFICATION (FIRST TIME ONLY)               */
     /* ------------------------------------------------------------------ */
     if (
       isFirstVerification &&
-      userData?.discount?.percentage === 15 &&
-      userData?.discount?.redeemed === false
+      userDiscount?.percentage === 15 &&
+      userDiscount?.redeemed === false
     ) {
-      const notificationsRef = collection(
-        db,
-        "users",
-        phone,
-        "notifications"
-      );
-
-      await addDoc(notificationsRef, {
-        title: "Welcome Bonus 🎉",
-        message:
-          "You’ve received a 15% welcome discount. Book your first service now!",
-        type: "WELCOME_BONUS",
-        read: false,
-        createdAt: serverTimestamp(),
-      });
+      await sendOtpVerifiedNotification({ userId: phone });
     }
 
     /* ------------------------------------------------------------------ */
@@ -72,7 +74,15 @@ export async function POST(req: Request) {
     });
 
     return NextResponse.json({
+      data: {
+        user: {
+          id: userSnap.id,
+          ...userData,
+          otpVerified: true,
+        },
+      },
       success: true,
+      error: null,
       user: {
         id: userSnap.id,
         ...userData,
@@ -82,7 +92,12 @@ export async function POST(req: Request) {
   } catch (error) {
     console.error("VERIFY_OTP_ERROR", error);
     return NextResponse.json(
-      { message: "Failed to verify OTP", error: String(error) },
+      {
+        data: null,
+        success: false,
+        error: String(error),
+        message: "Failed to verify OTP",
+      },
       { status: 500 }
     );
   }

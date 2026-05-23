@@ -4,14 +4,16 @@ import jwt from "jsonwebtoken";
 
 export const runtime = "nodejs"; // bcrypt & jsonwebtoken require node runtime
 
-const ADMIN_EMAIL = "admin@mico.com";
-const ADMIN_PLAIN = "Admin@123";
+const ADMIN_EMAIL = process.env.ADMIN_EMAIL!;
+
+const ADMIN_PLAIN = process.env.ADMIN_PASSWORD!;
+
 const SALT_ROUNDS = 10;
 
 // Hash the mock admin password at module init (synchronously for simplicity)
 const ADMIN_PASSWORD_HASH = bcrypt.hashSync(ADMIN_PLAIN, SALT_ROUNDS);
 
-const JWT_SECRET = process.env.JWT_SECRET || "dev-secret-change-this";
+const JWT_SECRET = process.env.JWT_SECRET!;
 
 type LoginBody = {
   email?: string;

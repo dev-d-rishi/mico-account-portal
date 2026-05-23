@@ -10,6 +10,28 @@ import {
   updateDoc,
 } from "firebase/firestore";
 import { db } from "@/lib/firebaseClient";
+import {
+  enqueueBookingReminder,
+  sendBookingCreatedNotification,
+} from "@/lib/services/notificationService";
+
+const normalizeSlotKey = (date: string, time: string) => `${date}|${time}`;
+
+const toNumber = (value: unknown) => {
+  const parsed = Number(value);
+  return Number.isFinite(parsed) ? parsed : 0;
+};
+
+const getVehiclePricing = (carPricing: any, vehicleSize: string) => {
+  if (!carPricing || typeof carPricing !== "object") return null;
+  if (vehicleSize && carPricing[vehicleSize]) return carPricing[vehicleSize];
+  const normalizedSize = String(vehicleSize || "").toLowerCase();
+  const fallbackKey = Object.keys(carPricing).find(
+    (k) => k.toLowerCase() === normalizedSize
+  );
+  if (fallbackKey) return carPricing[fallbackKey];
+  return null;
+};
 
 const buildServiceDateTime = (date: string, time: string) => {
   const [timePart, meridian] = time.split(" ");
@@ -42,10 +64,12 @@ export async function POST(req: Request) {
       service,
       date,
       time,
-      totalPrice,
       totalTime,
       payment,
       addOns,
+      coupon,
+      idempotencyKey,
+      slotKey,
     } = body;
 
     if (!userId || !vehicle || !address || !service || !date || !time) {
@@ -54,6 +78,162 @@ export async function POST(req: Request) {
         { status: 400 }
       );
     }
+
+    const requestIdempotencyKey =
+      (typeof idempotencyKey === "string" && idempotencyKey.trim()) ||
+      req.headers.get("x-idempotency-key") ||
+      null;
+
+    if (requestIdempotencyKey) {
+      const existingQuery = query(
+        collection(db, "bookings"),
+        where("userId", "==", userId),
+        where("idempotencyKey", "==", requestIdempotencyKey)
+      );
+      const existingSnap = await getDocs(existingQuery);
+      if (!existingSnap.empty) {
+        const existingDoc = existingSnap.docs[0];
+        return NextResponse.json({
+          success: true,
+          bookingId: existingDoc.id,
+          data: existingDoc.data(),
+          idempotentReplay: true,
+        });
+      }
+    }
+
+    const nowIso = new Date().toISOString();
+    const normalizedSlotKey =
+      typeof slotKey === "string" && slotKey.trim()
+        ? slotKey.trim()
+        : normalizeSlotKey(date, time);
+
+    const normalizedPayment = {
+      method: payment?.method ?? "UPI",
+      status: payment?.status ?? "pending",
+      paymentId: payment?.paymentId ?? payment?.razorpayPaymentId ?? null,
+      provider: payment?.provider ?? "internal",
+      razorpay: payment?.razorpay
+        ? {
+            orderId: payment.razorpay.orderId ?? payment.razorpayOrderId ?? null,
+            paymentId:
+              payment.razorpay.paymentId ?? payment.razorpayPaymentId ?? null,
+            signature:
+              payment.razorpay.signature ?? payment.razorpaySignature ?? null,
+          }
+        : {
+            orderId: payment?.razorpayOrderId ?? null,
+            paymentId: payment?.razorpayPaymentId ?? null,
+            signature: payment?.razorpaySignature ?? null,
+          },
+    };
+
+    // Server-authoritative pricing
+    const serviceId = service?.id;
+    if (!serviceId) {
+      return NextResponse.json(
+        { success: false, message: "Invalid service payload" },
+        { status: 400 }
+      );
+    }
+
+    const serviceSnap = await getDoc(doc(db, "services", serviceId));
+    if (!serviceSnap.exists()) {
+      return NextResponse.json(
+        { success: false, message: "Service not found" },
+        { status: 404 }
+      );
+    }
+
+    const serviceData = serviceSnap.data();
+    const vehicleSize = String(vehicle?.size ?? "");
+    const pricingEntry = getVehiclePricing(serviceData?.car_pricing, vehicleSize);
+    const serverBasePrice = toNumber(pricingEntry?.price);
+    if (serverBasePrice <= 0) {
+      return NextResponse.json(
+        { success: false, message: "Service not available for selected vehicle" },
+        { status: 400 }
+      );
+    }
+
+    const requestedAddOns = Array.isArray(addOns) ? addOns : [];
+    let addOnsTotal = 0;
+    if (requestedAddOns.length > 0) {
+      const allowedAddons = new Set(
+        Array.isArray(serviceData?.allowed_addons) ? serviceData.allowed_addons : []
+      );
+      for (const addOn of requestedAddOns) {
+        const addOnId = addOn?.id;
+        if (!addOnId || !allowedAddons.has(addOnId)) {
+          return NextResponse.json(
+            { success: false, message: "Invalid add-on selection" },
+            { status: 400 }
+          );
+        }
+        const addOnSnap = await getDoc(doc(db, "addons", addOnId));
+        if (!addOnSnap.exists()) {
+          return NextResponse.json(
+            { success: false, message: "Add-on not found" },
+            { status: 404 }
+          );
+        }
+        const addOnData = addOnSnap.data();
+        const addOnPrice = toNumber(
+          getVehiclePricing(addOnData?.price, vehicleSize)?.price
+        );
+        addOnsTotal += addOnPrice;
+      }
+    }
+
+    let firstTimeDiscountAmount = 0;
+    let couponDiscountAmount = 0;
+    const subtotal = serverBasePrice + addOnsTotal;
+
+    const userRef = doc(db, "users", userId);
+    const userSnap = await getDoc(userRef);
+    const userData = userSnap.exists() ? userSnap.data() : null;
+
+    if (userData?.discounts?.redeemed === false) {
+      const percentage = toNumber(userData?.discounts?.percentage);
+      if (percentage > 0) {
+        firstTimeDiscountAmount = Math.floor((subtotal * percentage) / 100);
+      }
+    }
+
+    if (coupon?.code) {
+      const couponQuery = query(
+        collection(db, "coupons"),
+        where("code", "==", String(coupon.code)),
+        where("active", "==", true)
+      );
+      const couponSnap = await getDocs(couponQuery);
+      if (!couponSnap.empty) {
+        const couponDoc = couponSnap.docs[0].data();
+        const amountAfterFirstDiscount = Math.max(subtotal - firstTimeDiscountAmount, 0);
+        const minAmount = toNumber(couponDoc?.minAmount);
+        const isEligible = !minAmount || amountAfterFirstDiscount >= minAmount;
+        const isExpired =
+          couponDoc?.expiry && new Date(couponDoc.expiry).getTime() < Date.now();
+
+        if (isEligible && !isExpired) {
+          if (couponDoc.type === "percentage") {
+            const percentageDiscount = (amountAfterFirstDiscount * toNumber(couponDoc.value)) / 100;
+            const maxDiscount = toNumber(couponDoc.maxDiscount);
+            couponDiscountAmount = maxDiscount
+              ? Math.min(percentageDiscount, maxDiscount)
+              : percentageDiscount;
+          } else if (couponDoc.type === "flat") {
+            couponDiscountAmount = toNumber(couponDoc.value);
+          }
+          couponDiscountAmount = Math.floor(couponDiscountAmount);
+        }
+      }
+    }
+
+    const serverTotalPrice = Math.max(
+      subtotal - firstTimeDiscountAmount - couponDiscountAmount,
+      0
+    );
 
     const bookingData = {
       userId,
@@ -66,57 +246,47 @@ export async function POST(req: Request) {
       addOns: addOns ?? [],
       date,
       time,
+      slotKey: normalizedSlotKey,
 
-      totalPrice: totalPrice ?? 0,
+      totalPrice: serverTotalPrice,
       totalTime: totalTime ?? 0,
-      payment: payment ?? {
-        method: "UPI",
-        status: "pending",
-        paymentId: null,
-      },
+      payment: normalizedPayment,
 
       status: "pending",
+      cancellation: {
+        cancelledAt: null,
+        cancelledBy: null,
+        cancelReason: null,
+      },
 
       assignedTo: {
         workerId: null,
         workerName: null,
       },
 
-      createdAt: new Date().toISOString(),
-      updatedAt: new Date().toISOString(),
+      idempotencyKey: requestIdempotencyKey,
+      createdAt: nowIso,
+      updatedAt: nowIso,
     };
 
     const docRef = await addDoc(collection(db, "bookings"), bookingData);
 
     if (userId) {
+      await sendBookingCreatedNotification({
+        userId,
+        bookingId: docRef.id,
+      });
+
       const serviceDateTime = buildServiceDateTime(date, time);
-
-      // ⏰ 1 hour before service
-      const notifyAt = new Date(serviceDateTime.getTime() - 60 * 60 * 1000);
-
-      // Only schedule if time is in future
-      if (notifyAt.getTime() > Date.now()) {
-        await addDoc(collection(db, "users", userId, "notifications"), {
-          type: "BOOKING_REMINDER",
-          title: "Booking Reminder",
-          message: `Your car wash is scheduled at ${time}. Please keep your vehicle ready.`,
-          bookingId: docRef.id,
-
-          scheduledAt: notifyAt.toISOString(),
-          sent: false,
-
-          createdAt: new Date().toISOString(),
-        });
-      }
+      await enqueueBookingReminder({
+        userId,
+        bookingId: docRef.id,
+        serviceTime: serviceDateTime.toISOString(),
+      });
     }
     // 🔑 Mark discount as redeemed in DB (one-time)
     if (userId) {
-      const userRef = doc(db, "users", userId);
-      const userSnap = await getDoc(userRef);
-
       if (userSnap.exists()) {
-        const userData = userSnap.data();
-
         if (userData?.discounts && userData.discounts.redeemed === false) {
           await updateDoc(userRef, {
             discounts: {

@@ -1,6 +1,7 @@
 import { NextResponse } from "next/server";
 import { db } from "@/lib/firebaseClient";
 import { doc, getDoc, updateDoc, serverTimestamp } from "firebase/firestore";
+import { getOptionalMobileAuth } from "@/lib/mobileAuth";
 
 type EditProfileUpdate = {
   updatedAt: ReturnType<typeof serverTimestamp>;
@@ -16,11 +17,16 @@ type EditProfileUpdate = {
  */
 export async function POST(req: Request) {
   try {
+    const auth = getOptionalMobileAuth(req);
+    if (auth.tokenPresent && !auth.isValid) {
+      console.warn("MOBILE_AUTH_INVALID_TOKEN edit-profile", auth.error);
+    }
+
     const { phone, name, email, alternatePhone, gender } = await req.json();
 
     if (!phone || phone.length !== 10) {
       return NextResponse.json(
-        { message: "Invalid phone number" },
+        { data: null, success: false, error: "Invalid phone number", message: "Invalid phone number" },
         { status: 400 }
       );
     }
@@ -37,7 +43,7 @@ export async function POST(req: Request) {
 
     if (Object.keys(updateData).length === 1) {
       return NextResponse.json(
-        { message: "No data provided to update" },
+        { data: null, success: false, error: "No data provided to update", message: "No data provided to update" },
         { status: 400 }
       );
     }
@@ -46,12 +52,12 @@ export async function POST(req: Request) {
     const userSnap = await getDoc(userRef);
 
     if (!userSnap.exists()) {
-      return NextResponse.json({ message: "User not found" }, { status: 404 });
+      return NextResponse.json({ data: null, success: false, error: "User not found", message: "User not found" }, { status: 404 });
     }
 
     if (userSnap.data()?.deleted === true) {
       return NextResponse.json(
-        { message: "Account is deleted" },
+        { data: null, success: false, error: "Account is deleted", message: "Account is deleted" },
         { status: 403 }
       );
     }
@@ -59,13 +65,15 @@ export async function POST(req: Request) {
     await updateDoc(userRef, updateData);
 
     return NextResponse.json({
+      data: null,
       success: true,
+      error: null,
       message: "Profile updated successfully",
     });
   } catch (error) {
     console.error("EDIT_PROFILE_ERROR", error);
     return NextResponse.json(
-      { message: "Failed to update profile", error: String(error) },
+      { data: null, success: false, error: String(error), message: "Failed to update profile" },
       { status: 500 }
     );
   }

@@ -23,11 +23,14 @@ export async function GET(req: Request) {
     const { searchParams } = new URL(req.url);
     const serviceId = searchParams.get('serviceId');
 
+    // If no serviceId is provided, return all addons
     if (!serviceId) {
-      return NextResponse.json(
-        { error: 'serviceId is required' },
-        { status: 400 }
-      );
+      const addonSnapshot = await getDocs(collection(db, 'addons'));
+      const addons = addonSnapshot.docs.map(docu => ({
+        id: docu.id,
+        ...docu.data(),
+      }));
+      return NextResponse.json({ addons });
     }
 
     // 1️⃣ Fetch service

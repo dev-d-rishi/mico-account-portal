@@ -2,9 +2,11 @@ import { db } from "@/lib/firebaseClient";
 import { NextResponse } from "next/server";
 import { doc, updateDoc, getDoc } from "firebase/firestore";
 
+const normalizeSlotKey = (date: string, time: string) => `${date}|${time}`;
+
 export async function POST(req: Request) {
   try {
-    const { bookingId, date, time} = await req.json();
+    const { bookingId, date, time, slotKey } = await req.json();
 
     if (!bookingId || !date || !time) {
       return NextResponse.json(
@@ -18,6 +20,10 @@ export async function POST(req: Request) {
     await updateDoc(ref, {
       date,
       time,
+      slotKey:
+        typeof slotKey === "string" && slotKey.trim()
+          ? slotKey.trim()
+          : normalizeSlotKey(date, time),
       updatedAt: new Date().toISOString(),
     });
 
